@@ -307,6 +307,51 @@ static void selection_observation(void)
           "saturating observer counters never wrap or prevent ordinary wake");
 }
 
+static void stop_reply_holds_through_capture_retirement(void)
+{
+    struct crystalhd_hw hw = research_setup(6, 5000);
+    research_enter(&hw);
+    research_resume(&hw);
+
+    hw.hw_pause_issued = true;
+    /* The firmware-command harness verifies publication before reply
+     * ownership is released. Exercise that next boundary on the real PM
+     * selector, setter, and finite attempt ledger. */
+    hw.FleaDecoderStopped = true;
+    const unsigned reads = device.reads, writes = device.writes;
+    const unsigned fll_writes = device.dram_writes;
+    real_fw_transaction_done(&hw);
+    check(hw.FleaPowerState == FLEA_PS_ACTIVE && hw.hw_pause_issued &&
+          !hw.FleaPowerSaved.valid && pm_ledger.attempts == 1 &&
+          device.reads == reads && device.writes == writes &&
+          device.dram_writes == fll_writes,
+          "STOP completion keeps the paused RX generation clocked without spending a down attempt");
+    hw.FleaPowerTransition = true;
+    check(private_set_power_state(&hw, FLEA_PS_LP_COMPLETE) == BC_STS_BUSY &&
+          device.dram_writes == fll_writes && pm_ledger.attempts == 1,
+          "a selected down racing STOP cannot zero FLL or start physical gating");
+    hw.FleaPowerTransition = false;
+
+    bool held;
+    check(crystalhd_flea_cleanup_begin(&hw, &held) == BC_STS_SUCCESS && held,
+          "capture teardown can reserve the clocked device after STOP");
+    crystalhd_flea_cleanup_end(&hw, held);
+    check(hw.FleaDecoderStopped && !hw.FleaCleanupActive,
+          "capture retirement releases only its nested reservation");
+
+    hw.FleaDecoderStopped = false; /* Matching START reply. */
+    real_fw_transaction_done(&hw);
+    check(hw.FleaPowerState == FLEA_PS_LP_COMPLETE && hw.FleaPowerSaved.valid &&
+          pm_ledger.attempts == 2,
+          "ordinary pressure can enter a distinct physical down after START");
+    research_resume(&hw);
+    hw.FleaDecoderStopped = true;
+    real_init_power_state(&hw);
+    check(!hw.FleaDecoderStopped,
+          "actual new-device PM initialization releases the former channel hold");
+    ++research_cases;
+}
+
 static void full_profile_budget(void)
 {
     struct crystalhd_hw hw = research_setup(CHD_PM_MAX_ATTEMPTS, CHD_PM_MAX_MS);
@@ -331,6 +376,7 @@ static void full_profile_budget(void)
 
 int main(void)
 {
+    stop_reply_holds_through_capture_retirement();
     full_profile_budget();
     selection_observation();
     limits_and_claim();

@@ -59,6 +59,7 @@ struct crystalhd_hw {
     TX_INPUT_BUFFER_INFO TxFwInputBuffInfo;
     enum FLEA_POWER_STATES FleaPowerState;
     uint32_t FleaEnablePWM;
+    bool FleaDecoderStopped;
     bool PwrDwnTxIntr, PwrDwnPiQIntr, SingleThreadAppFIFOEmpty;
     uint32_t EmptyCnt;
 };
@@ -85,6 +86,8 @@ static bool interrupt_transaction_enter;
 static bool complete_before_publication;
 static unsigned wait_calls;
 static bool transport_mailbox_posted;
+static bool observe_stop_hold_release, stop_hold_at_release;
+static unsigned stop_hold_releases;
 static bool complete_after_publication;
 static bool observe_transport_wait, transport_wait_entered;
 static unsigned research_locked_seen, research_unlocked_seen;
@@ -111,6 +114,10 @@ static int TestMutexLock(struct mutex *mutex)
 
 static void TestMutexUnlock(struct mutex *mutex)
 {
+    if (observe_stop_hold_release && mutex == &hardware.fwcmd_mutex) {
+        stop_hold_at_release = hardware.FleaDecoderStopped;
+        stop_hold_releases++;
+    }
     if (pthread_mutex_unlock(&mutex->native)) abort();
 }
 
@@ -1576,6 +1583,69 @@ static void ReplyOwnerPowerEvents(void)
     }
 }
 
+static void StopClockHoldReply(void)
+{
+    const uint32_t commands[] = {
+        eCMD_C011_DEC_CHAN_STOP_VIDEO, eCMD_C011_DEC_CHAN_START_VIDEO,
+    };
+    for (unsigned starting = 0; starting < 2; starting++) {
+        for (unsigned variant = 0; variant < 6; variant++) {
+            BC_FW_CMD command;
+            InitTransfer(&command, commands[starting], true);
+            hardware.channelNum = 0;
+            hardware.FleaDecoderStopped = starting;
+            BC_STATUS expected = BC_STS_SUCCESS;
+            switch (variant) {
+            case 1:
+                response_words[2] = 1;
+                expected = BC_STS_FW_CMD_ERR;
+                break;
+            case 2:
+                response_words[0] = commands[!starting];
+                break;
+            case 3:
+                response_words[1]++;
+                break;
+            case 4:
+                command.cmd[2] = 1;
+                break;
+            case 5:
+                response_read_status = BC_STS_IO_ERROR;
+                expected = BC_STS_IO_ERROR;
+                break;
+            }
+            const bool held = variant ? !!starting : !starting;
+            stop_hold_releases = 0;
+            observe_stop_hold_release = true;
+            Check(crystalhd_hw_fw_cmd_enter(&hardware) == BC_STS_SUCCESS,
+                  "ordinary ioctl owns the STOP/START transaction");
+            Check(crystalhd_flea_do_fw_cmd(&hardware, &command) == expected &&
+                  hardware.FleaDecoderStopped == held &&
+                  hardware.fwcmd_trans_active && !hardware.fwcmd_active,
+                  "only an exact successful STOP/START changes the clock hold");
+            observe_stop_hold_release = false;
+            Check(stop_hold_releases == 1 && stop_hold_at_release == held,
+                  "STOP/START clock hold is published before mailbox ownership is released");
+            crystalhd_hw_fw_cmd_leave(&hardware);
+            DestroyHardware();
+        }
+    }
+
+    const uint32_t between[] = {
+        eCMD_C011_DEC_CHAN_CLOSE, eCMD_C011_DEC_CHAN_OPEN,
+    };
+    for (unsigned i = 0; i < sizeof(between) / sizeof(between[0]); i++) {
+        BC_FW_CMD command;
+        InitTransfer(&command, between[i], true);
+        hardware.channelNum = 0;
+        hardware.FleaDecoderStopped = true;
+        Check(crystalhd_flea_do_fw_cmd(&hardware, &command) == BC_STS_SUCCESS &&
+              hardware.FleaDecoderStopped,
+              "CLOSE or replacement OPEN cannot end the clock hold");
+        DestroyHardware();
+    }
+}
+
 static void FirmwareWakeFailure(void)
 {
     unsigned state, failed;
@@ -1636,6 +1706,7 @@ int main(void)
     CommandPublicationFailure();
     UnpostedCountState();
     ReplyOwnerPowerEvents();
+    StopClockHoldReply();
     FirmwareWakeFailure();
     printf("Firmware command recovery: %u checks, %u failures (no hardware)\n",
            checks, failures);
