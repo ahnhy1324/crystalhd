@@ -1765,14 +1765,21 @@ gst_crystalhd_playback_paused(GstCrystalHdDec *self)
   return state == GST_STATE_PAUSED && pending == GST_STATE_VOID_PENDING;
 }
 
+typedef struct {
+  gint64 last_free_bytes;
+  gboolean timed_out;
+} GstCrystalHdInputSpaceObservation;
+
 static GstFlowReturn
 gst_crystalhd_wait_input_space(GstCrystalHdDec *self, gsize reservation,
-                               gint64 deadline, guint lock_levels)
+                               gint64 deadline, guint lock_levels,
+                               GstCrystalHdInputSpaceObservation *observation)
 {
   guint64 generation = self->generation;
   for (;;) {
     gint64 remaining;
     GstFlowReturn flow;
+    guint32 free_bytes;
 
     if (gst_crystalhd_is_flushing(self))
       return GST_FLOW_FLUSHING;
@@ -1784,13 +1791,19 @@ gst_crystalhd_wait_input_space(GstCrystalHdDec *self, gsize reservation,
       deadline = g_get_monotonic_time() + GST_CRYSTALHD_INPUT_TIMEOUT_US;
     remaining = gst_crystalhd_drain_remaining_us(deadline, g_get_monotonic_time());
     if (remaining == 0) {
-      GST_ELEMENT_ERROR(self, STREAM, DECODE,
-                        ("Timed out waiting for CrystalHD input capacity"),
-                        ("Whole-call reservation: %" G_GSIZE_FORMAT " bytes",
-                         reservation));
+      if (observation != NULL)
+        observation->timed_out = TRUE;
+      else
+        GST_ELEMENT_ERROR(self, STREAM, DECODE,
+                          ("Timed out waiting for CrystalHD input capacity"),
+                          ("Whole-call reservation: %" G_GSIZE_FORMAT " bytes",
+                           reservation));
       return GST_FLOW_ERROR;
     }
-    if (DtsTxFreeSize(self->device) >= reservation)
+    free_bytes = DtsTxFreeSize(self->device);
+    if (observation != NULL)
+      observation->last_free_bytes = free_bytes;
+    if (free_bytes >= reservation)
       return GST_FLOW_OK;
 
     /* The RX worker runs even when demuxed input is waiting for audio
@@ -2435,7 +2448,7 @@ gst_crystalhd_handle_frame(GstVideoDecoder *decoder,
       continue;
     }
     flow = gst_crystalhd_wait_input_space(self, reservation, deadline,
-                                         lock_levels);
+                                         lock_levels, NULL);
     if (flow != GST_FLOW_OK)
       goto input_flow_error;
     flow = gst_crystalhd_reconcile_recovery(self, frame, &recovery_active,
@@ -2631,7 +2644,9 @@ gst_crystalhd_drain(GstVideoDecoder *decoder)
   gint64 started;
   gint64 deadline;
   guint64 generation = self->generation;
-  BC_STATUS status;
+  gint last_drain_status = -1;
+  guint drain_attempts = 0;
+  GstCrystalHdInputSpaceObservation input = { .last_free_bytes = -1 };
   GstFlowReturn flow = GST_FLOW_OK;
   gboolean active = FALSE;
   gboolean recovery_active = FALSE;
@@ -2648,11 +2663,16 @@ gst_crystalhd_drain(GstVideoDecoder *decoder)
     if (flow != GST_FLOW_OK)
       return flow;
     if (!recovery_active) {
+      BC_STATUS status;
       flow = gst_crystalhd_wait_input_space(
-          self, GST_CRYSTALHD_EOS_RESERVATION, deadline, 1);
+          self, GST_CRYSTALHD_EOS_RESERVATION, deadline, 1, &input);
+      if (input.timed_out)
+        goto submit_timeout;
       if (flow != GST_FLOW_OK)
         return flow;
       status = DtsFlushInput(self->device, 0);
+      ++drain_attempts;
+      last_drain_status = status;
       flow = gst_crystalhd_reconcile_recovery(
           self, NULL, &recovery_active, &recovery_changed);
       if (flow != GST_FLOW_OK)
@@ -2670,7 +2690,7 @@ gst_crystalhd_drain(GstVideoDecoder *decoder)
       }
     }
     if (g_get_monotonic_time() >= deadline)
-      return GST_FLOW_ERROR;
+      goto submit_timeout;
     flow = gst_crystalhd_wait_output(self, generation, 1000, 1);
     if (flow != GST_FLOW_OK)
       return flow;
@@ -2760,6 +2780,24 @@ done:
     }
   }
   return flow;
+
+submit_timeout:
+  GST_ELEMENT_ERROR(self, STREAM, DECODE,
+                    ("CrystalHD drain request timed out (%s)",
+                     input.timed_out && input.last_free_bytes >= 0 &&
+                         input.last_free_bytes < (gint64)GST_CRYSTALHD_EOS_RESERVATION ?
+                         "input capacity" : (recovery_active || recovery_changed ?
+                                             "recovery" : "EOS submission")),
+                    ("elapsed-ms=%" G_GINT64_FORMAT " drain-attempts=%u "
+                     "last-drain-status=%d last-free-bytes=%" G_GINT64_FORMAT
+                     " reservation-bytes=%" G_GSIZE_FORMAT
+                     " recovery-active=%d recovery-changed=%d "
+                     "generation=%" G_GUINT64_FORMAT " recovery-generation=%" G_GUINT64_FORMAT,
+                     (g_get_monotonic_time() - started) / 1000,
+                     drain_attempts, last_drain_status, input.last_free_bytes,
+                     (gsize)GST_CRYSTALHD_EOS_RESERVATION, recovery_active,
+                     recovery_changed, self->generation, self->recovery_generation_seen));
+  return GST_FLOW_ERROR;
 }
 
 static gboolean
