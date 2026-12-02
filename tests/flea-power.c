@@ -40,7 +40,7 @@ struct crystalhd_rx_dma_pkt { unsigned unused; };
 struct crystalhd_hw {
     uint32_t FleaEnablePWM;
     enum FLEA_POWER_STATES FleaPowerState;
-    bool FleaPowerTransition, FleaPowerRecheck, hw_pause_issued;
+    bool FleaPowerTransition, FleaPowerRecheck, FleaDecoderStopped, hw_pause_issued;
     unsigned FleaIrqActive, FleaTxActive, FleaRawActive, FleaCleanupActive;
 #ifdef CRYSTALHD_ENABLE_PM_RESEARCH
     uint64_t FleaResearchSession;

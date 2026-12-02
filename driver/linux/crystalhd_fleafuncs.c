@@ -1045,6 +1045,7 @@ void crystalhd_flea_init_power_state(struct crystalhd_hw *hw)
 	hw->FleaPowerState = FLEA_PS_NONE;
 	hw->FleaPowerTransition = false;
 	hw->FleaPowerRecheck = false;
+	hw->FleaDecoderStopped = false;
 	hw->FleaTxActive = 0;
 	hw->FleaIrqActive = 0;
 	hw->FleaRawActive = 0;
@@ -1189,6 +1190,10 @@ BC_STATUS crystalhd_flea_set_power_state(struct crystalhd_hw *hw,
 
 	case FLEA_PS_LP_PENDING:
 	case FLEA_PS_LP_COMPLETE:
+		if (hw->FleaDecoderStopped) {
+			sts = BC_STS_BUSY;
+			break;
+		}
 		if (hw->FleaPowerState == FLEA_PS_LP_COMPLETE)
 			break;
 		if (hw->FleaPowerState != FLEA_PS_ACTIVE &&
@@ -1357,6 +1362,12 @@ retry:
 	case FLEA_EVT_PAUSE:
 	case FLEA_EVT_RX_PAUSE:
 	case FLEA_EVT_CMD_COMP:
+		if (hw->FleaDecoderStopped) {
+#ifdef CRYSTALHD_ENABLE_PM_RESEARCH
+			observed_reason = CHD_PM_SEL_STOP;
+#endif
+			break;
+		}
 		if (hw->FleaPowerState == FLEA_PS_LP_COMPLETE ||
 		    (PowerEvt == FLEA_EVT_CMD_COMP &&
 		     hw->FleaPowerState != FLEA_PS_LP_PENDING &&
@@ -2575,6 +2586,22 @@ BC_STATUS crystalhd_flea_do_fw_cmd(struct crystalhd_hw *hw, BC_FW_CMD *fw_cmd)
 	sts = crystalhd_flea_fw_cmd_post_proc(hw, fw_cmd);
 	if (sts != BC_STS_SUCCESS)
 		dev_err(dev, "crystalhd_fw_cmd_post_proc Failed.\n");
+
+	/* STOP woke the card for its command, but capture can still hold an
+	 * RX pause request until the following teardown. Publish the hold before
+	 * command ownership drops and an ordinary completion can try to sleep.
+	 * CLOSE and OPEN leave it in place until the new channel actually starts.
+	 */
+	if (sts == BC_STS_SUCCESS &&
+	    (cmd_buff[0] == eCMD_C011_DEC_CHAN_STOP_VIDEO ||
+	     cmd_buff[0] == eCMD_C011_DEC_CHAN_START_VIDEO) &&
+	    res_buff[0] == cmd_buff[0] && res_buff[1] == cmd_buff[1]) {
+		spin_lock_irqsave(&hw->lock, flags);
+		if (cmd_buff[2] == hw->channelNum)
+			hw->FleaDecoderStopped =
+				cmd_buff[0] == eCMD_C011_DEC_CHAN_STOP_VIDEO;
+		spin_unlock_irqrestore(&hw->lock, flags);
+	}
 
 done:
 	crystalhd_hw_fw_cmd_end(hw);

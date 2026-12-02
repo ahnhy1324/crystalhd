@@ -520,6 +520,8 @@ struct crystalhd_hw {
 	/* Serializes runtime transitions and cleanup heartbeat access. */
 	bool			FleaPowerTransition;
 	bool			FleaPowerRecheck;
+	/* An acknowledged decoder STOP keeps capture teardown clocked. */
+	bool			FleaDecoderStopped;
 	/* Actual TX preparation owners, distinct from passive FIFO queries. */
 	uint32_t		FleaTxActive;
 	/* Awake IRQ work owns firmware notifications after list retirement. */
