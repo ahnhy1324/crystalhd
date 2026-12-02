@@ -202,6 +202,7 @@ static bool DtsBeginTxQuiesce(DTS_LIB_CONTEXT *Ctx)
 	Ctx->txQuiescing = true;
 	DtsClearInputFragmentLocked(Ctx);
 	Ctx->bEOSCheck = false;
+	Ctx->recoveredEmptyEos = false;
 	Ctx->eosTxStart = Ctx->txBytesEnqueued;
 	Ctx->eosTxFence = Ctx->txBytesEnqueued;
 	Ctx->eosDrainGeneration++;
@@ -242,6 +243,7 @@ static void DtsResetTxTracking(DTS_LIB_CONTEXT *Ctx, bool clearFault)
 	Ctx->outputProgress = 0;
 	Ctx->bEOSCheck = false;
 	Ctx->eosTxComplete = false;
+	Ctx->recoveredEmptyEos = false;
 	if (clearFault)
 		Ctx->txDmaFault = false;
 	DtsUnLock(Ctx);
@@ -1709,6 +1711,7 @@ DtsSetInputFormat(
 	Ctx->VidParams = candidate.VidParams;
 	Ctx->PESConvParams = candidate.PESConvParams;
 	Ctx->recoveryInjectSpsPps = false;
+	Ctx->recoveredEmptyEos = false;
 	Ctx->SingleThreadedAppMode = candidate.SingleThreadedAppMode;
 	Ctx->EnableScaling = candidate.EnableScaling;
 	Ctx->bEnable720pDropHalf = candidate.bEnable720pDropHalf;
@@ -2606,8 +2609,10 @@ DtsSendData( HANDLE  hDevice ,
 		}
 		if (ulSizeInBytes <= DtsTxFreeSize(hDevice)) {
 			const BC_STATUS sts = txBufPush(&Ctx->circBuf, pUserData, ulSizeInBytes);
-			if (sts == BC_STS_SUCCESS)
+			if (sts == BC_STS_SUCCESS && ulSizeInBytes) {
 				Ctx->txBytesEnqueued += ulSizeInBytes;
+				Ctx->recoveredEmptyEos = false;
+			}
 			DtsUnLock(Ctx);
 			return sts;
 		}
@@ -3398,6 +3403,7 @@ DtsSendEOS( HANDLE  hDevice, uint32_t Op
 		return input_call.Status();
 	DtsLock(Ctx);
 	const bool fragmented_input = Ctx->inputFragmentActive;
+	const uint32_t state = Ctx->State;
 	DtsUnLock(Ctx);
 	if (fragmented_input)
 		return BC_STS_BUSY;
@@ -3411,12 +3417,12 @@ DtsSendEOS( HANDLE  hDevice, uint32_t Op
 	const bool divxTailBoundary = softRave && Ctx->DevId == BC_PCI_DEVID_FLEA &&
 		Ctx->VidParams.MediaSubType == BC_MSUBTYPE_DIVX;
 
-	if (Ctx->State == BC_DEC_STATE_CLOSE)
+	if (state == BC_DEC_STATE_CLOSE)
 	{
 		return BC_STS_DEC_NOT_OPEN;
 	}
 
-	if (Ctx->State == BC_DEC_STATE_STOP || Ctx->State == BC_DEC_STATE_FLUSH)
+	if (state == BC_DEC_STATE_STOP || state == BC_DEC_STATE_FLUSH)
 	{
 		return BC_STS_DEC_NOT_STARTED;
 	}
@@ -3427,6 +3433,13 @@ DtsSendEOS( HANDLE  hDevice, uint32_t Op
 	if (Op == 0 || Op == 5)
 	{
 		DtsLock(Ctx);
+		if (Op == 0 && Ctx->recoveredEmptyEos) {
+			sts = DtsRecoveryAdmissionStatus(Ctx);
+			if (sts == BC_STS_SUCCESS && DtsStopIsUnresolved(Ctx))
+				sts = BC_STS_BUSY;
+			DtsUnLock(Ctx);
+			return sts;
+		}
 		if (Op == 0)
 			Ctx->bEOSCheck = false;
 		Ctx->eosTxStart = Ctx->txBytesEnqueued;
@@ -4091,7 +4104,7 @@ DtsIsEndOfStream(
 	*bEOS = FALSE;
 	sts = DtsRecoveryAdmissionStatus(Ctx);
 	if (sts == BC_STS_SUCCESS)
-		*bEOS = Ctx->bEOS;
+		*bEOS = Ctx->bEOS || Ctx->recoveredEmptyEos;
 	DtsUnLock(Ctx);
 
 	return sts;

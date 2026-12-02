@@ -1630,10 +1630,13 @@ Function name:
 
 Description:
 
-    This command returns whether the end of stream(EOS) is reaching.
-    BCM70015 uses the firmware EOS indication, not an input/output timeout.
-    This does not imply that all queued output has been delivered: callers
-    must also receive remaining pictures. BCM70012 retains its legacy fallback.
+    Returns whether end of stream (EOS) has been reached. On BCM70015,
+    H.264 recovery preserves an acknowledged, fully transmitted EOS when
+    the replacement channel is empty. DtsFlushInput(handle, 0) can acknowledge
+    that same EOS without transmitting it again. Queuing new input or
+    resetting the stream ends this exception. BCM70015 ordinarily reports
+    the firmware indication. BCM70012 retains its legacy fallback.
+    Callers must also receive any remaining pictures.
 Parameters:
 
     hDevice     Handle to device. This is obtained via a prior call to
