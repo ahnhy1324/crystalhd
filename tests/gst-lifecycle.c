@@ -108,7 +108,7 @@ static struct {
   gboolean busy_stale;
   gboolean fail_input;
   gboolean fail_status;
-  gboolean fail_drain;
+  BC_STATUS drain_status;
   gboolean early_eos;
   gboolean publish_after_eos;
   guint input_calls;
@@ -751,7 +751,7 @@ BC_STATUS DtsFlushInput(HANDLE device, uint32_t operation)
       return BC_STS_ERROR;
     }
     mock.drain_calls++;
-    return mock.fail_drain ? BC_STS_ERROR : BC_STS_SUCCESS;
+    return mock.drain_status;
   }
   g_assert_cmpuint(operation, ==, 4);
   mock.flush_calls++;
@@ -3030,6 +3030,81 @@ test_eos_admission(void)
 }
 
 static void
+test_drain_request_timeout(void)
+{
+  const guint32 ample_space = GST_CRYSTALHD_INPUT_CAPACITY;
+  const struct {
+    const gchar *reason;
+    guint32 free_bytes;
+    gboolean recovering;
+    BC_STATUS drain_status;
+  } cases[] = {
+    { "input capacity", GST_CRYSTALHD_EOS_RESERVATION - 1, FALSE, BC_STS_SUCCESS },
+    { "recovery", ample_space, TRUE, BC_STS_SUCCESS },
+    { "EOS submission", ample_space, FALSE, BC_STS_BUSY }
+  };
+
+  for (guint i = 0; i < G_N_ELEMENTS(cases); i++) {
+    GstHarness *harness = new_decoder();
+    GstCrystalHdDec *self = GST_CRYSTALHD_DEC(harness->element);
+    GstBus *bus = gst_bus_new();
+    GstMessage *message;
+    GError *error = NULL;
+    gchar *debug = NULL;
+    gchar *headline;
+    gchar *fields;
+
+    gst_element_set_bus(harness->element, bus);
+    mock.auto_output = FALSE;
+    g_assert_cmpint(gst_harness_push(harness, new_input(0)), ==, GST_FLOW_OK);
+    mock.required_bytes = GST_CRYSTALHD_EOS_RESERVATION;
+    mock.free_bytes = cases[i].free_bytes;
+    mock.drain_status = cases[i].drain_status;
+    if (cases[i].recovering) {
+      mock_latch_recovery();
+      mock.recovery_query_advance_timeout = TRUE;
+    }
+
+    g_assert_cmpint(gst_crystalhd_drain(GST_VIDEO_DECODER(self)), ==, GST_FLOW_ERROR);
+    g_assert_false(self->draining);
+    g_assert_false(self->drain_idle);
+    g_assert_false(self->output_eos);
+    g_assert_cmpuint(self->timestamps.length, ==, 1);
+    g_assert_cmpuint(mock.unsafe_submissions, ==, 0);
+    if (cases[i].drain_status == BC_STS_BUSY)
+      g_assert_cmpuint(mock.drain_calls, >, 1);
+    else
+      g_assert_cmpuint(mock.drain_calls, ==, 0);
+
+    message = gst_bus_pop_filtered(bus, GST_MESSAGE_ERROR);
+    g_assert_nonnull(message);
+    gst_message_parse_error(message, &error, &debug);
+    g_assert_error(error, GST_STREAM_ERROR, GST_STREAM_ERROR_DECODE);
+    headline = g_strdup_printf("CrystalHD drain request timed out (%s)", cases[i].reason);
+    g_assert_cmpstr(error->message, ==, headline);
+    fields = g_strdup_printf("drain-attempts=%u last-drain-status=%d "
+        "last-free-bytes=%" G_GINT64_FORMAT " reservation-bytes=%" G_GSIZE_FORMAT
+        " recovery-active=%d ", mock.drain_calls,
+        mock.drain_calls ? (gint)cases[i].drain_status : -1,
+        cases[i].recovering ? -1 : (gint64)cases[i].free_bytes,
+        (gsize)GST_CRYSTALHD_EOS_RESERVATION, cases[i].recovering);
+    g_assert_nonnull(debug);
+    g_assert_nonnull(strstr(debug, fields));
+
+    g_free(fields);
+    g_free(headline);
+    g_free(debug);
+    g_clear_error(&error);
+    gst_message_unref(message);
+    gst_element_set_bus(harness->element, NULL);
+    gst_object_unref(bus);
+    mock.recovery_active = FALSE;
+    lifecycle_teardown(harness);
+    g_assert_cmpuint(mock.destroyed_inputs, ==, 1);
+  }
+}
+
+static void
 test_oversized_input_admission(void)
 {
   GstHarness *harness = new_decoder();
@@ -3196,15 +3271,60 @@ test_drain_completion_requires_idle(void)
 static void
 test_incomplete_drain(void)
 {
-  GstHarness *harness = new_decoder();
-  mock.auto_output = FALSE;
-  g_assert_cmpint(gst_harness_push(harness, new_input(0)), ==, GST_FLOW_OK);
-  /* A backend EOS indication cannot turn a missing picture into success. */
-  g_assert_cmpint(gst_crystalhd_drain(GST_VIDEO_DECODER(harness->element)),
-                  ==, GST_FLOW_ERROR);
-  g_assert_cmpuint(GST_CRYSTALHD_DEC(harness->element)->timestamps.length, ==, 1);
-  gst_harness_teardown(harness);
-  g_assert_cmpuint(mock.destroyed_inputs, ==, 1);
+  for (guint prior_delivery = 0; prior_delivery <= 1; prior_delivery++) {
+    GstHarness *harness = new_decoder();
+    GstCrystalHdDec *self = GST_CRYSTALHD_DEC(harness->element);
+    GstBus *bus = gst_bus_new();
+    GstMessage *message;
+    GError *error = NULL;
+    gchar *debug = NULL;
+    gchar *generation;
+
+    gst_element_set_bus(harness->element, bus);
+    if (prior_delivery) {
+      GstBuffer *output;
+      g_assert_cmpint(gst_harness_push(harness, new_input(0)), ==, GST_FLOW_OK);
+      output = gst_harness_try_pull(harness);
+      check_output(output, 0, 1);
+      gst_buffer_unref(output);
+    }
+    mock.auto_output = FALSE;
+    g_assert_cmpint(gst_harness_push(harness, new_input(prior_delivery * 40 * GST_MSECOND)),
+                    ==, GST_FLOW_OK);
+    /* The mock reports EOS on an empty ready queue. The synthetic clock
+     * reaches the deadline while the accepted picture is still outstanding. */
+    g_assert_cmpint(gst_crystalhd_drain(GST_VIDEO_DECODER(self)), ==, GST_FLOW_ERROR);
+    g_assert_cmpuint(self->timestamps.length, ==, 1);
+
+    message = gst_bus_pop_filtered(bus, GST_MESSAGE_ERROR);
+    g_assert_nonnull(message);
+    gst_message_parse_error(message, &error, &debug);
+    g_assert_error(error, GST_STREAM_ERROR, GST_STREAM_ERROR_DECODE);
+    g_assert_cmpstr(error->message, ==, "CrystalHD drain timed out (1 pending pictures)");
+    g_assert_nonnull(debug);
+    g_assert_nonnull(strstr(debug, "elapsed-ms=10000 "));
+    g_assert_nonnull(strstr(debug, "pending-frame-count=1 "));
+    g_assert_nonnull(strstr(debug, "second-field-pending=0 "));
+    g_assert_nonnull(strstr(debug, "worker-active=0 "));
+    g_assert_nonnull(strstr(debug, "finish-frame-pending=0 "));
+    g_assert_nonnull(strstr(debug, "drain-idle=1 "));
+    g_assert_nonnull(strstr(debug, "eos-latched=1 "));
+    g_assert_nonnull(strstr(debug, prior_delivery ? "last-delivery-age-ms=10000 " :
+                           "last-delivery-age-ms=-1 "));
+    g_assert_nonnull(strstr(debug, "no-progress-limit-ms=10000 "));
+    generation = g_strdup_printf(" generation=%" G_GUINT64_FORMAT " ", self->generation);
+    g_assert_nonnull(strstr(debug, generation));
+    g_assert_nonnull(strstr(debug, "recovery-generation=0"));
+
+    g_free(generation);
+    g_free(debug);
+    g_clear_error(&error);
+    gst_message_unref(message);
+    gst_element_set_bus(harness->element, NULL);
+    gst_object_unref(bus);
+    lifecycle_teardown(harness);
+    g_assert_cmpuint(mock.destroyed_inputs, ==, prior_delivery + 1);
+  }
 }
 
 static void
@@ -4498,6 +4618,7 @@ static void
 test_blocked_delivery(gconstpointer data)
 {
   DeliveryGate gate = { 0 };
+  GstVideoDecoder *decoder;
   GThread *operation;
   GstBuffer *output;
   gboolean completed_while_blocked;
@@ -4511,6 +4632,7 @@ test_blocked_delivery(gconstpointer data)
   g_cond_init(&gate.changed);
   finish_trace_setup = GPOINTER_TO_INT(data) == 4 ? 4 : 0;
   gate.harness = new_decoder();
+  decoder = GST_VIDEO_DECODER(gate.harness->element);
   finish_trace_setup = 0;
   mock.auto_output = FALSE;
   probe = gst_pad_add_probe(gate.harness->sinkpad, GST_PAD_PROBE_TYPE_BUFFER |
@@ -4526,6 +4648,11 @@ test_blocked_delivery(gconstpointer data)
   g_assert_true(gate.entered);
   g_assert_true(gate.lease_released);
   g_mutex_unlock(&gate.lock);
+  if (gate.drain) {
+    GST_VIDEO_DECODER_STREAM_LOCK(decoder);
+    g_assert_true(GST_CRYSTALHD_DEC(decoder)->finish_frame_pending);
+    GST_VIDEO_DECODER_STREAM_UNLOCK(decoder);
+  }
   if (GPOINTER_TO_INT(data) == 4) {
     gchar *snapshot;
     g_signal_emit_by_name(gate.harness->element, "finish-trace-snapshot", &snapshot);
@@ -4555,6 +4682,11 @@ test_blocked_delivery(gconstpointer data)
    * cleanup path. A broken outer stream lock cannot hang the regression.
    */
   g_thread_join(operation);
+  if (gate.drain) {
+    GST_VIDEO_DECODER_STREAM_LOCK(decoder);
+    g_assert_false(GST_CRYSTALHD_DEC(decoder)->finish_frame_pending);
+    GST_VIDEO_DECODER_STREAM_UNLOCK(decoder);
+  }
   gst_pad_remove_probe(gate.harness->sinkpad, probe);
   if (gate.flush) {
     GstSegment segment;
@@ -4666,7 +4798,7 @@ test_natural_caps_errors(void)
     mock.auto_output = FALSE;
     g_assert_cmpint(gst_harness_push(harness, new_input(0)), ==, GST_FLOW_OK);
     if (mode == 0)
-      mock.fail_drain = TRUE;
+      mock.drain_status = BC_STS_ERROR;
     else if (mode == 1)
       mock.early_eos = TRUE;
     else if (mode == 2) {
@@ -4683,7 +4815,7 @@ test_natural_caps_errors(void)
     g_assert_cmpuint(self->timestamps.length, ==, mode == 3 ? 0 : 1);
     g_assert_cmpuint(mock.close_calls, ==, 0);
     g_assert_cmpuint(mock.successful_opens, ==, 1);
-    mock.fail_drain = FALSE;
+    mock.drain_status = BC_STS_SUCCESS;
     mock.free_bytes = 1024 * 1024;
     if (mode >= 2)
       g_assert_true(gst_harness_push_event(harness, gst_event_new_flush_stop(TRUE)));
@@ -4719,14 +4851,14 @@ test_natural_caps_raw_boundaries(void)
       GstVideoCodecState *old = self->input_state;
       guint64 generation = self->generation;
       guint closes = mock.close_calls;
-      mock.fail_drain = TRUE;
+      mock.drain_status = BC_STS_ERROR;
       g_assert_false(gst_crystalhd_set_format(GST_VIDEO_DECODER(self), old));
       g_assert_true(self->input_state == old);
       g_assert_cmpuint(self->generation, ==, generation);
       g_assert_cmpuint(mock.close_calls, ==, closes);
       g_assert_cmpuint(self->timestamps.length, ==, 1);
       g_assert_cmpuint(mock.accepted_count, ==, 1);
-      mock.fail_drain = FALSE;
+      mock.drain_status = BC_STS_SUCCESS;
     }
     caps = gst_caps_from_string(
         "video/x-vc1,parsed=true,width=16,height=16,framerate=30/1");
@@ -4998,6 +5130,18 @@ test_recovery_blocked_delivery_reconcile(void)
   output = wait_for_output(gate.harness);
   check_output(output, 0, 0x71);
   gst_buffer_unref(output);
+  /* Receiving the buffer can precede finish_frame's return. Wait for
+   * retirement before checking that the old delivery did not set the age. */
+  g_mutex_lock(&self->output_lock);
+  deadline = g_get_monotonic_time() + 2 * G_USEC_PER_SEC;
+  while (self->output_active &&
+         g_cond_wait_until(&self->output_cond, &self->output_lock, deadline))
+    ;
+  g_assert_false(self->output_active);
+  g_mutex_unlock(&self->output_lock);
+  GST_VIDEO_DECODER_STREAM_LOCK(GST_VIDEO_DECODER(self));
+  g_assert_cmpint(self->last_finish_us, ==, 0);
+  GST_VIDEO_DECODER_STREAM_UNLOCK(GST_VIDEO_DECODER(self));
   g_assert_null(gst_harness_try_pull(gate.harness));
   g_assert_false(gate.timed_out);
   gst_harness_teardown(gate.harness);
@@ -5603,6 +5747,7 @@ main(int argc, char **argv)
   g_test_add_func("/crystalhd/lifecycle/input-admission-flush", test_input_admission_flush);
   g_test_add_func("/crystalhd/lifecycle/input-wait-new-generation", test_input_wait_new_generation);
   g_test_add_func("/crystalhd/lifecycle/eos-admission", test_eos_admission);
+  g_test_add_func("/crystalhd/lifecycle/drain-request-timeout", test_drain_request_timeout);
   g_test_add_func("/crystalhd/lifecycle/oversized-input-admission", test_oversized_input_admission);
   g_test_add_func("/crystalhd/lifecycle/input-reservation-boundaries", test_input_reservation_boundaries);
   g_test_add_func("/crystalhd/lifecycle/metadata-admission", test_metadata_admission);
