@@ -530,33 +530,43 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            bc bison build-essential curl flex gcc-multilib git libelf-dev libssl-dev
+            bc bison build-essential curl flex gcc-multilib git jq libelf-dev libssl-dev
 
-      - name: Resolve current upstream kernel
+      - name: Resolve upstream kernel
+        env:
+          KERNEL_TRACK: ${{ matrix.track }}
         run: |
-          banner=$(curl -fsSL https://www.kernel.org/finger_banner)
-          case "${{ matrix.track }}" in
-            stable)
-              version=$(printf '%s\n' "$banner" | sed -n \
-                's/^The latest stable version of the Linux kernel is:[[:space:]]*//p')
-              repository=https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git
+          repository=https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git
+          case "$KERNEL_TRACK" in
+            lts-5.15)
+              # Keep both lanes on the final release after it leaves the active feed.
+              version=5.15.227
               ;;
-            mainline)
-              version=$(printf '%s\n' "$banner" | sed -n \
-                's/^The latest mainline version of the Linux kernel is:[[:space:]]*//p')
-              repository=https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git
+            stable|mainline|lts-*)
+              manifest=$(curl -fsSL https://www.kernel.org/releases.json)
+              version=$(jq -ers --arg track "$KERNEL_TRACK" '
+                select(length == 1) | .[0]
+                | if $track == "stable" then [.latest_stable.version]
+                  elif $track == "mainline" then
+                    [.releases[] | select(.moniker == "mainline") | .version]
+                  else
+                    ($track | ltrimstr("lts-")) as $series
+                    | [.releases[] | select(.moniker == "longterm") | .version
+                       | strings | select(startswith($series + "."))]
+                  end
+                | select(length == 1) | .[0] | strings
+                | select(test("\\A[0-9]+\\.[0-9]+(\\.[0-9]+)?" +
+                    (if $track == "mainline" then "(-rc[0-9]+)?" else "" end) + "\\z"))
+              ' <<< "$manifest")
               ;;
-            lts-*)
-              series=${{ matrix.track }}
-              series=${series#lts-}
-              version=$(printf '%s\n' "$banner" | awk -v series="$series" \
-                'index($0, "longterm " series " version") {
-                   sub(/^.*:[[:space:]]*/, ""); print
-                 }')
-              repository=https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git
+            *)
+              echo "Unknown kernel track: $KERNEL_TRACK" >&2
+              exit 1
               ;;
           esac
-          test -n "$version"
+          if [ "$KERNEL_TRACK" = mainline ]; then
+            repository=https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git
+          fi
           echo "KERNEL_VERSION=$version" >> "$GITHUB_ENV"
           echo "KERNEL_DIR=$RUNNER_TEMP/linux-$version" >> "$GITHUB_ENV"
           echo "KERNEL_REPOSITORY=$repository" >> "$GITHUB_ENV"
