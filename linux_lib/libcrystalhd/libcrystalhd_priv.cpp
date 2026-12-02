@@ -4399,6 +4399,14 @@ static BC_STATUS DtsRestoreAfterResume(DTS_LIB_CONTEXT *Ctx)
 
 	DtsLock(Ctx);
 	const bool resendEos = Ctx->bEOSCheck;
+	const bool retiredEos = resendEos && Ctx->bEOS && Ctx->eosTxComplete &&
+		!Ctx->txDmaFault && !Ctx->txPending &&
+		Ctx->eosTxFence > Ctx->eosTxStart &&
+		Ctx->txBytesRetired == Ctx->eosTxFence &&
+		Ctx->txBytesEnqueued == Ctx->eosTxFence;
+	const bool completedH264Drain = Ctx->DevId == BC_PCI_DEVID_FLEA &&
+		Ctx->VidParams.MediaSubType == BC_MSUBTYPE_H264 &&
+		(Ctx->recoveredEmptyEos || (priorState == BC_DEC_STATE_START && retiredEos));
 	DtsUnLock(Ctx);
 
 	DtsSetCoreClock(hDevice, 180); /* Link's established recovery clock. */
@@ -4454,6 +4462,13 @@ static BC_STATUS DtsRestoreAfterResume(DTS_LIB_CONTEXT *Ctx)
 	sts = DtsStartCapture(hDevice);
 	if (sts != BC_STS_SUCCESS)
 		return sts;
+	/* Carry a completed drain into the empty replacement, including when
+	 * the previous recovery had already carried it without a new submission. */
+	DtsLock(Ctx);
+	Ctx->recoveredEmptyEos = completedH264Drain &&
+		!Ctx->txBytesEnqueued && !Ctx->txBytesRetired &&
+		!Ctx->txPending && !Ctx->txDmaFault && !Ctx->outputProgress;
+	DtsUnLock(Ctx);
 	if (resendEos) {
 		sts = DtsSendEOS(hDevice, 0);
 		if (sts != BC_STS_SUCCESS)

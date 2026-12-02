@@ -423,6 +423,7 @@ typedef struct _DTS_LIB_CONTEXT{
 	uint64_t		eosDrainGeneration;
 	uint64_t		outputProgress;
 	bool			eosTxComplete;
+	bool			recoveredEmptyEos;
 	bool			txDmaFault;
 	pthread_t		htxThread; // Handle to TX thread
 	uint8_t			*alignBuf;

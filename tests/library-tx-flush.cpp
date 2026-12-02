@@ -1932,6 +1932,75 @@ static void test_recovery_open_failure_retires_shared_decoder_owner()
 	      "replacement Open failure remains terminally consumable");
 }
 
+static void test_recovery_after_h264_eos()
+{
+	for (bool completed : {true, false}) {
+		RecoveryFixture fixture(BC_PCI_DEVID_FLEA);
+		DTS_LIB_CONTEXT &context = fixture.context;
+		check(txBufFlush(&context.circBuf) == BC_STS_SUCCESS,
+		      "the prior H.264 drain has already retired all input");
+		context.bEOSCheck = true;
+		context.bEOS = completed;
+		context.eosTxComplete = true;
+		context.eosTxStart = 128;
+		context.eosTxFence = 128 + 235;
+		context.txBytesEnqueued = context.txBytesRetired = context.eosTxFence;
+		const auto once = expected_recovery_stages(BC_PCI_DEVID_FLEA);
+		auto expected = once;
+		if (completed) {
+			recovery.power_states = {BC_HW_SUSPEND, BC_HW_RESUME, BC_HW_RUNNING,
+						 BC_HW_SUSPEND, BC_HW_RESUME, BC_HW_RUNNING};
+			expected.insert(expected.end(), once.begin(), once.end());
+		}
+		observe_recovery_eos_packetization = true;
+		std::thread worker([&] {
+			worker_thread = true;
+			txThreadProc(&context);
+			worker_thread = false;
+		});
+		worker.join();
+
+		uint8_t eos = 0;
+		check(recovery.order == expected &&
+		      context.recoveryGeneration == (completed ? 2U : 1U) &&
+		      DtsIsEndOfStream(&context, &eos) == BC_STS_SUCCESS &&
+		      (eos != 0) == completed,
+		      "a completed prior H.264 drain survives two empty recovery epochs");
+		if (!completed) {
+			check(!observe_recovery_eos_packetization && context.bEOSCheck &&
+			      context.txBytesEnqueued != 0,
+			      "an unobserved prior EOS still replays ordinary EOS packets");
+			continue;
+		}
+
+		check(observe_recovery_eos_packetization && context.circBuf.busySize == 0 &&
+		      context.txBytesEnqueued == 0 && context.txBytesRetired == 0 &&
+		      !context.bEOS && !context.bEOSCheck && !context.eosTxComplete &&
+		      run.dma_calls == 0,
+		      "recovery completes the empty replacement drain without firmware EOS");
+		uint8_t input[sizeof(packet) + 4] = {};
+		std::memcpy(input, packet, sizeof(packet));
+		check(DtsProcInputFragment(&context, input, 0, 0, false,
+					   DTS_INPUT_FRAGMENT_FIRST) == BC_STS_INV_ARG &&
+		      DtsProcInputFragment(&context, input, sizeof(packet), 0, false,
+					   DTS_INPUT_FRAGMENT_LAST) == BC_STS_INV_ARG &&
+		      DtsSendData(&context, input, 0, 0, false) == BC_STS_SUCCESS,
+		      "zero-byte or rejected input leaves the recovered channel empty");
+		check(DtsFlushInput(&context, 0) == BC_STS_SUCCESS &&
+		      DtsIsEndOfStream(&context, &eos) == BC_STS_SUCCESS && eos &&
+		      context.circBuf.busySize == 0 && context.txBytesEnqueued == 0,
+		      "public mode 0 remains idempotent after input that queued no bytes");
+		check(DtsProcInput(&context, input, sizeof(packet), 100000, false) ==
+			  BC_STS_SUCCESS &&
+		      DtsIsEndOfStream(&context, &eos) == BC_STS_SUCCESS && !eos,
+		      "queuing H.264 input invalidates the empty drain");
+		const uint64_t input_bytes = context.txBytesEnqueued;
+		check(input_bytes != 0 && DtsFlushInput(&context, 0) == BC_STS_SUCCESS &&
+		      context.bEOSCheck && context.txBytesEnqueued > input_bytes,
+		      "mode 0 packetizes a drain after new input");
+	}
+}
+
 static void test_paused_recovery_resends_eos_before_restoring_pause()
 {
 	RecoveryFixture fixture(BC_PCI_DEVID_FLEA);
@@ -2096,6 +2165,7 @@ static void test_recovery_transaction()
     test_resume_only_epochs_rearm_after_running();
     test_pending_recovery_does_not_resurrect_close();
 	test_recovery_open_failure_retires_shared_decoder_owner();
+	test_recovery_after_h264_eos();
 	test_paused_recovery_resends_eos_before_restoring_pause();
     test_suspend_latches_admission_before_resume();
     test_persistent_suspend_allows_terminal_close();
